@@ -72,6 +72,9 @@ function playEvent(event) {
     case 'tackle':
       audio.tackle();
       break;
+    case 'save':
+      audio.save();
+      break;
     case 'goal':
       audio.goal();
       break;

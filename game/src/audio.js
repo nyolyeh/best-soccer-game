@@ -89,6 +89,10 @@ export function createAudio() {
     tackle() {
       noise(0.08, 0.16, 500);
     },
+    save() {
+      tone(110, 0.12, 'sine', 0.4, 60);
+      noise(0.1, 0.22, 700);
+    },
     crossbar() {
       tone(1180, 0.35, 'triangle', 0.3, 900);
       tone(1560, 0.25, 'triangle', 0.18, 1200);

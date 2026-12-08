@@ -156,6 +156,9 @@ function doGoal(game, scoringTeam) {
   game.ball.owner = null;
   game.ball.vx *= 0.2;
   game.ball.vy *= 0.2;
+  // The ball rests on the turf inside the net for the whole celebration.
+  game.ball.z = 0;
+  game.ball.vz = 0;
   spawnGoalEffects(game, scoringTeam);
 }
 
@@ -166,6 +169,7 @@ function doSetPiece(game, type, team, x, y) {
   game.ball.vy = 0;
   game.ball.vz = 0;
   game.ball.z = 0;
+  game.ball.trail.length = 0;
   if (type === OUT_THROW) {
     game.ball.x = x;
     game.ball.y = y;
@@ -186,6 +190,10 @@ function finishSetPiece(game) {
     ?? game.players.find((p) => p.team === sp.team && p.role === 'MF');
   taker.x = game.ball.x + (sp.team === 0 ? -20 : 20);
   taker.y = game.ball.y;
+  // Face strictly inward (toward the pitch centre): the owned ball sits 17px ahead
+  // of the taker, and facing outward would start it outside the pitch and
+  // immediately re-trigger out-of-bounds.
+  taker.face = Math.atan2(PITCH.y + PITCH.height / 2 - taker.y, PITCH.x + PITCH.width / 2 - taker.x);
   game.ball.owner = taker;
   game.ball.lastTouch = sp.team;
   if (sp.team === 0) game.controlled = taker;
@@ -366,6 +374,8 @@ export function stepMatch(game, dt, ctrl) {
   }
 
   separatePlayers(game.players);
+  // Separation can shove a player out of bounds: clamp everyone after it.
+  for (const p of game.players) clampToPitch(p, p.role === 'GK' ? 30 : 0);
 
   // Ball: possession, then physics, then what the ball did.
   const prevOwner = ball.owner;
@@ -375,6 +385,7 @@ export function stepMatch(game, dt, ctrl) {
     game.controlled = ball.owner;
   }
   const result = stepBall(game, dt);
+  if (result.save) events.push('save');
   if (result.crossbar) {
     events.push('crossbar');
     game.shake = Math.max(game.shake, 6);

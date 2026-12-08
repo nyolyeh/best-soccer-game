@@ -2,12 +2,16 @@
 // tackles, goalposts, the crossbar, the net, and throw-ins, goal kicks and corners.
 // The ball is (x, y, z) with (vx, vy, vz); z is height, gravity pulls it back down.
 
-import { BALL, BALL_R, GOAL, PITCH, PLAYER } from './config.js';
+import { BALL, BALL_R, GOAL, PITCH, PLAYER, PLAYER_R } from './config.js';
 
 export const OUT_NONE = 0;
 export const OUT_THROW = 1;
 export const OUT_GOAL_KICK = 2;
 export const OUT_CORNER = 3;
+
+/** A rising ball an outfielder can still reach; a goalkeeper reaches higher. */
+const BLOCK_Z_OUTFIELD = 45;
+const BLOCK_Z_GK = GOAL.crossbar * 0.85;
 
 function pitchCenterY() {
   return PITCH.y + PITCH.height / 2;
@@ -25,10 +29,10 @@ function clampSpeed(ball) {
   }
 }
 
-/** Move the ball one step. Returns { goal, crossbar, out, outTeam, outX, outY }. */
+/** Move the ball one step. Returns { goal, crossbar, save, out, outTeam, outX, outY }. */
 export function stepBall(game, dt) {
   const ball = game.ball;
-  const result = { goal: -1, crossbar: false, out: OUT_NONE, outTeam: 0, outX: 0, outY: 0 };
+  const result = { goal: -1, crossbar: false, save: false, out: OUT_NONE, outTeam: 0, outX: 0, outY: 0 };
   if (ball.owner) {
     // Stuck to the carrier's feet, a step ahead of where they face.
     const p = ball.owner;
@@ -38,10 +42,27 @@ export function stepBall(game, dt) {
     ball.vx = 0;
     ball.vy = 0;
     ball.vz = 0;
+    // An owned ball can still score or go out: a dribble into the goal counts,
+    // and the ball is clamped to the touchlines everywhere else.
+    const left = PITCH.x;
+    const right = PITCH.x + PITCH.width;
+    const top = PITCH.y;
+    const bottom = PITCH.y + PITCH.height;
+    if (ball.x < left && inMouth(ball.y)) {
+      result.goal = 1;
+      return result;
+    }
+    if (ball.x > right && inMouth(ball.y)) {
+      result.goal = 0;
+      return result;
+    }
+    ball.x = Math.max(left + BALL_R, Math.min(right - BALL_R, ball.x));
+    ball.y = Math.max(top + BALL_R, Math.min(bottom - BALL_R, ball.y));
     return result;
   }
 
-  ball.vz -= BALL.gravity * dt;
+  // Gravity only pulls a ball that is up or moving up; a resting ball stays put.
+  if (ball.z > 0 || ball.vz > 0) ball.vz -= BALL.gravity * dt;
   ball.x += ball.vx * dt;
   ball.y += ball.vy * dt;
   ball.z += ball.vz * dt;
@@ -83,8 +104,9 @@ export function stepBall(game, dt) {
           const ny = dy / d;
           const dot = ball.vx * nx + ball.vy * ny;
           if (dot < 0) {
-            ball.vx -= 2 * dot * nx;
-            ball.vy -= 2 * dot * ny;
+            // Damped reflection off the post (restitution 0.7), not a perfect bounce.
+            ball.vx -= 1.7 * dot * nx;
+            ball.vy -= 1.7 * dot * ny;
             ball.x = postX + nx * (BALL_R + 4);
             ball.y = postY + ny * (BALL_R + 4);
             result.crossbar = true;
@@ -94,8 +116,14 @@ export function stepBall(game, dt) {
     }
   }
 
-  // Goal lines: inside the mouth and under the bar is a goal; over the bar is over.
-  if (ball.x - BALL_R < left && ball.vx < 0) {
+  // A fast or rising ball runs into a player instead of passing through them.
+  const speedBefore = Math.hypot(ball.vx, ball.vy);
+  const blocker = resolveBallPlayerCollision(game);
+  if (blocker && !ball.owner && (blocker.role === 'GK' || speedBefore > 560)) result.save = true;
+
+  // Goal lines: the ball's CENTRE must cross the line, inside the mouth and under
+  // the bar, for a goal; over the bar is over.
+  if (ball.x < left && ball.vx < 0) {
     if (inMouth(ball.y)) {
       if (ball.z > GOAL.crossbar) {
         // Over the bar: out behind the goal — goal kick if the attacker touched it last.
@@ -112,10 +140,15 @@ export function stepBall(game, dt) {
         result.goal = 1;
       }
     } else {
+      // Outside the mouth: out behind the goal, decided here, not by a recheck.
+      result.out = ball.lastTouch === 1 ? OUT_GOAL_KICK : OUT_CORNER;
+      result.outTeam = ball.lastTouch === 1 ? 0 : 1;
+      result.outX = left;
+      result.outY = ball.y;
       ball.x = left + BALL_R;
       ball.vx = -ball.vx * 0.55;
     }
-  } else if (ball.x + BALL_R > right && ball.vx > 0) {
+  } else if (ball.x > right && ball.vx > 0) {
     if (inMouth(ball.y)) {
       if (ball.z > GOAL.crossbar) {
         // Over the bar: out behind the goal.
@@ -132,19 +165,42 @@ export function stepBall(game, dt) {
         result.goal = 0;
       }
     } else {
+      // Outside the mouth: out behind the goal, decided here, not by a recheck.
+      result.out = ball.lastTouch === 0 ? OUT_GOAL_KICK : OUT_CORNER;
+      result.outTeam = ball.lastTouch === 0 ? 1 : 0;
+      result.outX = right;
+      result.outY = ball.y;
       ball.x = right - BALL_R;
       ball.vx = -ball.vx * 0.55;
     }
   }
 
-  // Behind the goal (over the bar or into the net): stop at the net back.
-  if (ball.x < left - GOAL.depth) ball.x = left - GOAL.depth;
-  if (ball.x > right + GOAL.depth) ball.x = right + GOAL.depth;
+  // Net containment: once the ball is behind the goal line inside the net, the side
+  // netting and the back net keep it in while the celebration runs.
+  for (const side of [-1, 1]) {
+    const gx = side < 0 ? left : right;
+    const behind = side < 0 ? ball.x < gx : ball.x > gx;
+    if (behind && ball.z < GOAL.crossbar) {
+      if (ball.y < cy - GOAL.mouth / 2 + BALL_R) {
+        ball.y = cy - GOAL.mouth / 2 + BALL_R;
+        if (ball.vy < 0) ball.vy = -ball.vy * 0.5;
+      } else if (ball.y > cy + GOAL.mouth / 2 - BALL_R) {
+        ball.y = cy + GOAL.mouth / 2 - BALL_R;
+        if (ball.vy > 0) ball.vy = -ball.vy * 0.5;
+      }
+      const backX = side < 0 ? left - GOAL.depth : right + GOAL.depth;
+      if ((side < 0 && ball.x < backX) || (side > 0 && ball.x > backX)) {
+        ball.x = backX;
+        ball.vx *= 0.3;
+        ball.vy *= 0.5;
+      }
+    }
+  }
 
-  // Touchlines: top and bottom are throw-ins; goal lines outside the mouth are
-  // goal kicks (last touch by an attacker) or corners (last touch by a defender).
+  // Touchlines: top and bottom are throw-ins — but only when nothing else already
+  // put the ball out this step (the endline decides first at a corner).
   if (ball.y - BALL_R < top && ball.vy < 0) {
-    if (ball.x > left && ball.x < right) {
+    if (result.out === OUT_NONE && ball.x > left && ball.x < right) {
       result.out = OUT_THROW;
       result.outTeam = 1 - ball.lastTouch;
       result.outX = Math.max(left + 30, Math.min(right - 30, ball.x));
@@ -153,7 +209,7 @@ export function stepBall(game, dt) {
     ball.y = top + BALL_R;
     ball.vy = -ball.vy * 0.5;
   } else if (ball.y + BALL_R > bottom && ball.vy > 0) {
-    if (ball.x > left && ball.x < right) {
+    if (result.out === OUT_NONE && ball.x > left && ball.x < right) {
       result.out = OUT_THROW;
       result.outTeam = 1 - ball.lastTouch;
       result.outX = Math.max(left + 30, Math.min(right - 30, ball.x));
@@ -161,19 +217,6 @@ export function stepBall(game, dt) {
     }
     ball.y = bottom - BALL_R;
     ball.vy = -ball.vy * 0.5;
-  }
-  if (result.goal < 0 && result.out === OUT_NONE) {
-    if (ball.x - BALL_R <= left && !inMouth(ball.y)) {
-      result.out = ball.lastTouch === 1 ? OUT_GOAL_KICK : OUT_CORNER;
-      result.outTeam = ball.lastTouch === 1 ? 0 : 1;
-      result.outX = left;
-      result.outY = ball.y;
-    } else if (ball.x + BALL_R >= right && !inMouth(ball.y)) {
-      result.out = ball.lastTouch === 0 ? OUT_GOAL_KICK : OUT_CORNER;
-      result.outTeam = ball.lastTouch === 0 ? 1 : 0;
-      result.outX = right;
-      result.outY = ball.y;
-    }
   }
   return result;
 }
@@ -203,6 +246,67 @@ export function tryCatch(game) {
   ball.z = 0;
   ball.trail.length = 0;
   best.holdT = 0.6;
+  return best;
+}
+
+/**
+ * A free ball runs into a player. tryCatch already traps slow, low balls; this is for
+ * the ones it cannot: fast shots and rising balls. A goalkeeper reaches higher than an
+ * outfielder. A slow, low ball is trapped cleanly; anything else is deflected off the
+ * blocker (velocity reflected about the collision normal, damped) and the blocker is
+ * returned. Returns null when no player is in the way.
+ */
+export function resolveBallPlayerCollision(game) {
+  const ball = game.ball;
+  if (ball.owner) return null;
+  const speed = Math.hypot(ball.vx, ball.vy);
+  if (speed < 60 && ball.z === 0) return null;
+  let best = null;
+  let bestD = 1e9;
+  for (const p of game.players) {
+    // A player who just kicked cannot immediately block their own ball.
+    if (p.kickCd > 0) continue;
+    const maxZ = p.role === 'GK' ? BLOCK_Z_GK : BLOCK_Z_OUTFIELD;
+    if (ball.z > maxZ) continue;
+    const d = Math.hypot(p.x - ball.x, p.y - ball.y);
+    if (d < PLAYER_R + BALL_R + 2 && d < bestD) {
+      best = p;
+      bestD = d;
+    }
+  }
+  if (!best) return null;
+  if (speed < 300 && ball.z < 20) {
+    ball.owner = best;
+    ball.lastTouch = best.team;
+    ball.vx = 0;
+    ball.vy = 0;
+    ball.vz = 0;
+    ball.z = 0;
+    ball.trail.length = 0;
+    best.holdT = 0.6;
+    return best;
+  }
+  let nx = ball.x - best.x;
+  let ny = ball.y - best.y;
+  const nd = Math.hypot(nx, ny);
+  if (nd < 0.01) {
+    nx = 1;
+    ny = 0;
+  } else {
+    nx /= nd;
+    ny /= nd;
+  }
+  const dot = ball.vx * nx + ball.vy * ny;
+  if (dot < 0) {
+    ball.vx -= 1.6 * dot * nx;
+    ball.vy -= 1.6 * dot * ny;
+  }
+  ball.vx *= 0.6;
+  ball.vy *= 0.6;
+  ball.vz = Math.max(0, ball.vz * 0.5);
+  ball.lastTouch = best.team;
+  ball.x = best.x + nx * (PLAYER_R + BALL_R + 2);
+  ball.y = best.y + ny * (PLAYER_R + BALL_R + 2);
   return best;
 }
 
@@ -242,10 +346,12 @@ export function applyPass(game, passer, tx, ty) {
   const target = best ?? null;
   const ax = target ? target.x + target.vx * 0.25 : tx;
   const ay = target ? target.y + target.vy * 0.25 : ty;
-  const d = Math.hypot(ax - ball.x, ay - ball.y) || 1;
+  // Aim from the passer's feet, not from the ball: the ball sits 17px ahead of the
+  // passer, so aiming from the ball would fire backwards at a close cursor.
+  const d = Math.hypot(ax - passer.x, ay - passer.y) || 1;
   ball.owner = null;
-  ball.vx = ((ax - ball.x) / d) * PLAYER.passSpeed;
-  ball.vy = ((ay - ball.y) / d) * PLAYER.passSpeed;
+  ball.vx = ((ax - passer.x) / d) * PLAYER.passSpeed;
+  ball.vy = ((ay - passer.y) / d) * PLAYER.passSpeed;
   ball.vz = 0;
   ball.z = 0;
   ball.lastTouch = passer.team;
@@ -257,13 +363,15 @@ export function applyPass(game, passer, tx, ty) {
 /** Charged shot toward (tx, ty): power 0..1 sets speed and height. */
 export function applyShot(game, shooter, power, tx, ty) {
   const ball = game.ball;
+  const p0 = Math.max(0, Math.min(1, power));
   const tired = shooter.stamina < PLAYER.tiredThreshold;
-  const p = tired ? power * PLAYER.tiredShotFactor : power;
+  const p = tired ? p0 * PLAYER.tiredShotFactor : p0;
   const speed = PLAYER.shotSpeedMin + (PLAYER.shotSpeedMax - PLAYER.shotSpeedMin) * p;
-  const d = Math.hypot(tx - ball.x, ty - ball.y) || 1;
+  // Aim from the shooter's feet, not from the ball (see applyPass).
+  const d = Math.hypot(tx - shooter.x, ty - shooter.y) || 1;
   ball.owner = null;
-  ball.vx = ((tx - ball.x) / d) * speed;
-  ball.vy = ((ty - ball.y) / d) * speed;
+  ball.vx = ((tx - shooter.x) / d) * speed;
+  ball.vy = ((ty - shooter.y) / d) * speed;
   ball.vz = PLAYER.shotVzMin + (PLAYER.shotVzMax - PLAYER.shotVzMin) * p;
   ball.lastTouch = shooter.team;
   shooter.kickCd = PLAYER.catchCooldown;
@@ -300,10 +408,15 @@ export function separatePlayers(players) {
       const dy = b.y - a.y;
       const d = Math.hypot(dx, dy);
       const min = 26;
-      if (d > 0.01 && d < min) {
+      if (d < min) {
         const push = (min - d) / 2;
-        const nx = dx / d;
-        const ny = dy / d;
+        // Exact overlap has no direction: nudge apart deterministically along x.
+        let nx = 1;
+        let ny = 0;
+        if (d > 0.01) {
+          nx = dx / d;
+          ny = dy / d;
+        }
         a.x -= nx * push;
         a.y -= ny * push;
         b.x += nx * push;
